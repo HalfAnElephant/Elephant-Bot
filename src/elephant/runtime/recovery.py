@@ -435,8 +435,18 @@ class RuntimeRecovery:
             if self._github is None:
                 from elephant.capabilities.gateway import standard_registry
                 from elephant.jobs.worker import configured_github
+                def github_claim(context):
+                    with self.core.db.engine.connect() as conn:
+                        run = conn.execute(select(runs).where(runs.c.id == context.run_id)).mappings().first()
+                        if run is None:
+                            raise PermissionError("recovery source run is unavailable")
+                        claim = self.core.leader.sessions.learning.source_claim(conn, run)
+                        if claim is None:
+                            raise PermissionError("recovery source claim is unavailable")
+                        return claim
                 self._github = standard_registry(github=configured_github(SimpleNamespace(
-                    github_host=self.core.settings.orchestration.github_host))).verify
+                    github_host=self.core.settings.orchestration.github_host,
+                    github_config=lambda: self.core.settings.github, github_claim=github_claim))).verify
             return await self._github(context, action, arguments, data)
         if action.name.startswith("icloud.") and os.environ.get("ICLOUD_CALENDAR_CONFIG"):
             if self._icloud is None:

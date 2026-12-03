@@ -442,6 +442,78 @@
       "title": "ExecutionConfig",
       "type": "object"
     },
+    "GitHubConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "instance_id": {
+          "default": "github",
+          "minLength": 1,
+          "title": "Instance Id",
+          "type": "string"
+        },
+        "bot_id": {
+          "default": "",
+          "title": "Bot Id",
+          "type": "string"
+        },
+        "repositories": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Repositories",
+          "type": "object"
+        },
+        "sender_ids": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "title": "Sender Ids",
+          "type": "array"
+        },
+        "owner_user_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Owner User Id"
+        },
+        "installation_id": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Installation Id"
+        },
+        "token_env": {
+          "default": "ELEPHANT_GITHUB_BOT_TOKEN",
+          "title": "Token Env",
+          "type": "string"
+        },
+        "webhook_secret_env": {
+          "default": "ELEPHANT_GITHUB_WEBHOOK_SECRET",
+          "title": "Webhook Secret Env",
+          "type": "string"
+        }
+      },
+      "title": "GitHubConfig",
+      "type": "object"
+    },
     "HermesConfig": {
       "additionalProperties": false,
       "properties": {
@@ -1176,6 +1248,20 @@
       },
       "title": "Adapters",
       "type": "array"
+    },
+    "github": {
+      "$ref": "#/$defs/GitHubConfig",
+      "default": {
+        "enabled": false,
+        "instance_id": "github",
+        "bot_id": "",
+        "repositories": {},
+        "sender_ids": [],
+        "owner_user_id": null,
+        "installation_id": null,
+        "token_env": "ELEPHANT_GITHUB_BOT_TOKEN",
+        "webhook_secret_env": "ELEPHANT_GITHUB_WEBHOOK_SECRET"
+      }
     },
     "admin_token_env": {
       "default": "ELEPHANT_ADMIN_TOKEN",

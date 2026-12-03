@@ -1,6 +1,7 @@
 """Credentialed Git transport runs only against a trusted, sanitized repository."""
 import asyncio
 import base64
+import inspect
 import os
 import re
 import shutil
@@ -21,7 +22,10 @@ class GitService:
         env = {"PATH": os.defpath, "HOME": "/nonexistent/elephant-git", "LANG": "C.UTF-8",
                "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"}
         if authenticate:
-            token = self.credentials(context).get("GH_TOKEN") or self.credentials(context).get("GH_ENTERPRISE_TOKEN")
+            credentials = self.credentials(context)
+            if inspect.isawaitable(credentials):
+                credentials = await credentials
+            token = credentials.get("GH_TOKEN") or credentials.get("GH_ENTERPRISE_TOKEN")
             if token:
                 encoded = base64.b64encode(("x-access-token:" + token).encode()).decode()
                 env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.extraHeader",

@@ -42,6 +42,9 @@ class SessionService:
                 and event.conversation.surface == Surface.PRIVATE
                 and event.conversation.remote_conversation_id == self.settings.owner.id):
             return self.settings.owner.id
+        github = self.settings.github
+        if github.admits(event) and event.principal.remote_user_id == github.owner_user_id:
+            return self.settings.owner.id
         namespace = event.principal.identity_namespace
         for binding in self.settings.owner.qq_bindings:
             if namespace == "qq_app:" + binding.app_id and event.principal.remote_user_id == binding.user_openid:

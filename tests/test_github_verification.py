@@ -379,3 +379,12 @@ async def test_unclassified_effect_is_rejected_before_credentials(context):
         await cli({"argv": ["api", "graphql", "--input", "-"],
                    "stdin": '{"query":"mutation { createIssue { id } }"}'}, context)
     assert not credentials
+
+
+@pytest.mark.parametrize("argv", [["auth", "token"], ["auth", "login"], ["extension", "exec", "anything"]])
+async def test_credential_management_is_not_a_model_capability(context, argv):
+    credentials = []
+    cli = GitHubCLI("unreachable", credentials=lambda c: credentials.append(c) or {})
+    with pytest.raises(ValueError, match="cannot be resolved"):
+        await cli({"argv": argv}, context)
+    assert not credentials

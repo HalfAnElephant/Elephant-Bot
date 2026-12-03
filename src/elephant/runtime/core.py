@@ -134,6 +134,8 @@ class Core:
         if (adapter is None or event.conversation.bot_identity_id != adapter.config.bot_id
                 or event.principal.adapter_instance_id != event.conversation.adapter_instance_id):
             return False
+        if getattr(adapter.config, "kind", None) == "github" and not self.settings.github.admits(event):
+            return False
         return self.permissions.check(self.access(event), "conversation.receive", "conversation:" + event.conversation.key).allowed
 
     def valid_bot_reply(self, event):

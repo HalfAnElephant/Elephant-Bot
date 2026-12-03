@@ -17,6 +17,7 @@ class Surface(StrEnum):
     PRIVATE = "private"
     GROUP = "group"
     GUILD_CHANNEL = "guild_channel"
+    GITHUB_ISSUE = "github_issue"
     GUILD_PRIVATE = "guild_private"
 
 

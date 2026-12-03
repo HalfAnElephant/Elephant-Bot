@@ -1,5 +1,6 @@
 """Thin argv-only GitHub CLI adapter with conservative effect classification."""
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -364,10 +365,9 @@ class GitHubCLI:
             argv = ["api", f"repos/{repository}/pulls/{number}/reviews", "--method", "POST", "--input", "-"]
             stdin = json.dumps({"event": event, "body": body, "commit_id": reviewed}, ensure_ascii=False)
         checked = normalize_argv(argv)
-        if argv and argv[0] in {"api", "pr", "issue", "run", "workflow", "repo", "release", "project"}:
-            action = classify(argv, context, stdin)
-            if action.effect == "unknown":
-                raise ValueError("GitHub command target or effect cannot be resolved safely")
+        action = classify(argv, context, stdin)
+        if action.effect == "unknown":
+            raise ValueError("GitHub command target or effect cannot be resolved safely")
         for value in flag_values(checked, "--input", "--body-file", "--template-file"):
             if value != "-":
                 raise ValueError("file input must use literal stdin or stdin_ref")
@@ -384,6 +384,8 @@ class GitHubCLI:
         if context.repository:
             environment["GH_REPO"] = context.repository
         credentials = self.credentials(context)
+        if inspect.isawaitable(credentials):
+            credentials = await credentials
         if set(credentials) - {"GH_TOKEN", "GH_ENTERPRISE_TOKEN"}:
             raise ValueError("credential provider returned unsupported environment fields")
         environment.update(credentials)

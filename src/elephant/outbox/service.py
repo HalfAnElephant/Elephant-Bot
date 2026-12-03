@@ -129,7 +129,8 @@ class Outbox:
         defer_to_leader=False,
     ):
         ids = []
-        if (target.adapter_instance_id in self.markdown_adapters and target.surface in {"private", "group", "guild_channel", "guild_private"}
+        if ((target.surface == "github_issue" or target.adapter_instance_id in self.markdown_adapters
+                and target.surface in {"private", "group", "guild_channel", "guild_private"})
                 and text.strip() and len(text) <= 10000):
             # Preserve the complete Markdown unit. Oversize output is explicitly rendered
             # as text below rather than silently truncating or breaking a code fence.
@@ -565,7 +566,7 @@ class Outbox:
                 ).limit(1)).first()
             )
         try:
-            if getattr(config, "kind", None) == "official":
+            if getattr(config, "kind", None) in {"official", "github"}:
                 def authorize(envelope=envelope, adapter=adapter):
                     return adapters.get(envelope.target.adapter_instance_id) is adapter and (
                         not pre_send or pre_send(envelope))

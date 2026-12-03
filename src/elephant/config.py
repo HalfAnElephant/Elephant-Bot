@@ -1,6 +1,7 @@
 import json
+import re
 from pathlib import Path
-from typing import Literal
+from typing import ClassVar, Literal
 
 import yaml
 from pydantic import Field, model_validator
@@ -80,6 +81,48 @@ class AdapterConfig(DTO):
             if self.intents & (1 << 9) and not self.full_mode_enabled:
                 raise ValueError("guild full-message intent requires full_mode_enabled and platform permission")
         return self
+
+
+class GitHubConfig(DTO):
+    kind: ClassVar[str] = "github"
+    transport: ClassVar[str] = "webhook"
+    admin_users: ClassVar[tuple[str, ...]] = ()
+    host: ClassVar[str] = "github.com"
+    enabled: bool = False
+    instance_id: str = Field(default="github", min_length=1)
+    bot_id: str = ""
+    repositories: dict[str, str] = Field(default_factory=dict)
+    sender_ids: tuple[str, ...] = ()
+    owner_user_id: str | None = None
+    installation_id: str | None = None
+    token_env: str = "ELEPHANT_GITHUB_BOT_TOKEN"
+    webhook_secret_env: str = "ELEPHANT_GITHUB_WEBHOOK_SECRET"
+
+    @model_validator(mode="after")
+    def valid(self):
+        if self.instance_id == "admin_api":
+            raise ValueError("reserved GitHub instance ID")
+        if self.enabled and not (self.bot_id and self.repositories and self.sender_ids):
+            raise ValueError("enabled GitHub adapter requires bot, repositories and senders")
+        if self.owner_user_id is not None and self.owner_user_id not in self.sender_ids:
+            raise ValueError("GitHub owner must be an allowed sender")
+        ids = [*self.repositories, *self.sender_ids]
+        if self.installation_id is not None:
+            ids.append(self.installation_id)
+        if any(not re.fullmatch(r"[1-9][0-9]*", value) for value in ids):
+            raise ValueError("GitHub identities must be positive decimal IDs")
+        if any(not re.fullmatch(r"[A-Za-z0-9-]+/[A-Za-z0-9_.-]+", name)
+               or name.split("/")[1] in {".", ".."} for name in self.repositories.values()):
+            raise ValueError("invalid GitHub repository name")
+        return self
+
+    def admits(self, event):
+        ref, principal = event.conversation, event.principal
+        repo, _, number = ref.remote_conversation_id.partition("#")
+        return (self.enabled and ref.adapter_instance_id == principal.adapter_instance_id == self.instance_id
+                and ref.bot_identity_id == self.bot_id and ref.surface == "github_issue"
+                and principal.identity_namespace == self.host and principal.remote_user_id in self.sender_ids
+                and repo in self.repositories and re.fullmatch(r"[1-9][0-9]*", number) is not None)
 
 
 class ModelConfig(DTO):
@@ -190,6 +233,7 @@ class Settings(DTO):
     deployment_id: str = "elephant-local"
     database: str = "var/core.db"
     adapters: tuple[AdapterConfig, ...] = ()
+    github: GitHubConfig = GitHubConfig()
     admin_token_env: str = "ELEPHANT_ADMIN_TOKEN"
     internal_token_env: str = "ELEPHANT_INTERNAL_TOKEN"
     model: ModelConfig = ModelConfig()
@@ -210,6 +254,8 @@ class Settings(DTO):
     @model_validator(mode="after")
     def distinct(self):
         ids = [a.instance_id for a in self.adapters]
+        if self.github.enabled:
+            ids.append(self.github.instance_id)
         if len(ids) != len(set(ids)):
             raise ValueError("adapter instance IDs must be unique")
         output = max(
