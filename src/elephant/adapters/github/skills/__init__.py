@@ -1,0 +1,16 @@
+from functools import cache
+from pathlib import Path
+
+
+@cache
+def comment_guidance():
+    root = Path(__file__).parent
+    instructions = (
+        "当前任务源自 GitHub 评论。按当前指令选择适用技能。所有获授权的 @ 指令都要回应；"
+        "无发现、需要澄清或执行受阻时也给出明确结果。Worker 将证据交回 Leader。"
+        "Leader 的最终答复由 Outbox 回到原帖，避免另用 GitHub 工具重复发布总结。"
+    )
+    parts = [instructions]
+    for name in ("pr-review", "create-issue"):
+        parts.append((root / name / "SKILL.md").read_text(encoding="utf-8").strip())
+    return "\n\n".join(parts)

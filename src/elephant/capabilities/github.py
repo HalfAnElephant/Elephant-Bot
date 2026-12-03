@@ -301,8 +301,12 @@ def classify(argv, context, stdin=""):
                 return Action("github.unclassified", resources, "unknown")
         if "reviews" in suffix and effect == "write":
             body = api_payload(argv, stdin) or {}
-            operation = "review." + {"APPROVE": "approve", "REQUEST_CHANGES": "request_changes",
-                                      "COMMENT": "comment"}.get(body.get("event"), "create")
+            verdict = {"APPROVE": "approve", "REQUEST_CHANGES": "request_changes", "COMMENT": "comment"}.get(body.get("event"))
+            if (not re.fullmatch(r"pulls/\d+/reviews", "/".join(suffix)) or method != "POST" or not verdict
+                    or len(flag_values(argv, "--method")) > 1 or urlsplit(endpoint).query
+                    or (flag_values(argv, "--input") and fields)):
+                return Action("github.unclassified", resources, "unknown")
+            operation = "review." + verdict
         if kind == "api":
             return Action("github.api.read", resources if match else (f"github:{host}",)) if effect == "read" else Action("github.unclassified", resources, "unknown")
         return Action(f"github.{kind}.{operation}", resources, effect)
@@ -324,6 +328,26 @@ def classify(argv, context, stdin=""):
                    "delete", "enable", "disable", "dispatch", "run", "checkout", "clone", "download"}:
         return Action(f"github.{family}.{command}", resources, "write")
     return Action("github.unclassified", resources, "unknown")
+
+
+def authorize_webhook_review(event, action, resources):
+    """A webhook comment may choose a verdict only for its own PR."""
+    from elephant.adapters.github.inbound import is_comment_event
+
+    verdict = {"github.pr.review.approve": "/approve",
+               "github.pr.review.request_changes": "/request-changes"}.get(action)
+    if not verdict or not is_comment_event(event):
+        return
+    text = next((segment.get("text", "") for segment in event.get("segments", ())
+                 if segment.get("type") == "text"), "")
+    permalink = (event.get("reply_context") or {}).get("permalink") or ""
+    target = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)#issuecomment-\d+", permalink)
+    expected = ({f"repo:github.com/{target[1].lower()}",
+                 f"pr:github.com/{target[1].lower()}#{target[2]}"} if target else set())
+    if (not text.splitlines() or text.splitlines()[0].strip() != verdict or not expected
+            or set(resources) != expected):
+        raise PermissionError("GitHub webhook verdict requires an explicit first-line " + verdict
+                              + " command and the originating PR")
 
 
 class GitHubCLI:

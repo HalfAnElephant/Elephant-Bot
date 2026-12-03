@@ -462,7 +462,11 @@ class Core:
         self.reply(event, json.dumps(facts, ensure_ascii=False, default=str))
 
     async def command(self, event):
-        command, *arguments = event.text.strip().split(maxsplit=1)
+        text = event.text.strip()
+        if (event.conversation.surface == Surface.GITHUB_ISSUE and event.reply_context
+                and event.reply_context.permalink):
+            text = text.removesuffix("\n\n" + event.reply_context.permalink).strip()
+        command, *arguments = text.split(maxsplit=1)
         command = canonical_command(command)
         argument = arguments[0] if arguments else ""
         access = self.access(event)
@@ -541,6 +545,10 @@ class Core:
         try:
             if not self.allowed(event) or event.sender_is_bot or event.event_type != "message.created":
                 return
+            github = event.conversation.surface == Surface.GITHUB_ISSUE
+            if github and event.reply_context and event.text.strip() == event.reply_context.permalink:
+                self.reply(event, "请在 @ 提及后说明需要我处理的内容。")
+                return
             command = canonical_command((event.text.strip().split(maxsplit=1) or [""])[0])
             if command in CONTROL_COMMANDS:
                 text = await self.command(event)
@@ -551,6 +559,8 @@ class Core:
                         self.outbox.retrigger(conn, event)
                 return
             if self.state(event.conversation.key)["mode"] == "silent":
+                if github:
+                    self.reply(event, "当前对话已静默；发送 /resume 可恢复。")
                 return
             if event.conversation.surface not in {Surface.PRIVATE, Surface.GUILD_PRIVATE} and not (
                     event.mentions_bot or self.valid_bot_reply(event)):
@@ -571,6 +581,8 @@ class Core:
                     self.outbox.retrigger(conn, event)
                 return
             if not self.settings.interactive_execution_enabled:
+                if github:
+                    self.reply(event, "当前未启用交互任务执行，暂时无法处理这次请求。")
                 return
             context = await self.knowledge.prepare(event, self.context_for(event))
             admission = self.sessions.enqueue(event, access=self.access(event), context=context)
@@ -580,7 +592,8 @@ class Core:
                 self.outbox.retrigger(conn, event)
         except (PermissionError, ValueError, LookupError) as error:
             logger.warning("Input rejected", extra={"data": {"error_type": type(error).__name__}})
-            if event.conversation.surface == Surface.PRIVATE:
+            if (event.conversation.surface == Surface.PRIVATE
+                    or event.conversation.surface == Surface.GITHUB_ISSUE and self.allowed(event)):
                 if isinstance(error, PermissionError):
                     text = "这次无法操作这项内容，请确认你是在原来的对话中继续。"
                 elif isinstance(error, LookupError):
@@ -596,6 +609,8 @@ class Core:
             retry = True  # Preserve pending ingress if the receipt lookup also fails.
             retry = event.text.strip() == "/clear" or self.controls.replayable(event)
             error_code = type(error).__name__
+            if not retry and event.conversation.surface == Surface.GITHUB_ISSUE and self.allowed(event):
+                self.reply(event, "这次请求处理失败，请稍后重新发起。")
             return False if retry else None
         finally:
             if not retry:
@@ -787,6 +802,15 @@ class Core:
                 return False
             return (self.permissions.check(access, "notification.send", "conversation:" + envelope.target.key).allowed
                     and self.validate_context(access, json.loads(task["context_json"])))
+        if (envelope.target.surface == Surface.GITHUB_ISSUE and envelope.origin_kind == "chat"
+                and not envelope.origin_id.startswith(("turn:", "progress:"))):
+            with self.db.engine.connect() as conn:
+                raw = conn.scalar(select(inbox.c.event_json).where(inbox.c.id == envelope.origin_id))
+            if not raw:
+                return False
+            event = InboundEvent.model_validate_json(raw)
+            return (event.conversation == envelope.target and event.principal == envelope.requester
+                and event.reply_context == envelope.reply_context and self.allowed(event))
         return True
 
     async def tick(self, *, dispatch=True):

@@ -10,6 +10,7 @@ from sqlalchemy import select
 from elephant.adapters.github.inbound import accept_comment
 from elephant.app import create_app
 from elephant.config import Settings
+from elephant.domain import OutboundEnvelope
 from elephant.storage.schema import inbox
 
 
@@ -47,8 +48,17 @@ def test_authenticated_comment_is_durable_and_deduplicated(github_config, commen
     assert event.conversation.remote_conversation_id == "42#12"
     assert event.principal.remote_user_id == "7"
     assert event.principal.identity_namespace == "github.com"
+    assert event.reply_context.permalink == comment_payload["comment"]["html_url"]
     with incoming.db.engine.connect() as conn:
         assert conn.execute(select(inbox.c.state)).scalar_one() == "PENDING"
+
+
+@pytest.mark.parametrize("text", ["@elephant-bot", "@elephant-bot \n "])
+def test_empty_addressed_comment_is_accepted(github_config, comment_payload, incoming, clock, text):
+    comment_payload["comment"]["body"] = text
+    assert accept_comment(github_config, "deployment", incoming, clock, *signed(comment_payload))["accepted"]
+    [event] = incoming.pending()
+    assert event.text.strip() == event.reply_context.permalink
 
 
 @pytest.mark.parametrize("change", ["repository_id", "repository_name", "sender", "bot", "self", "mention", "indented", "quoted", "fenced", "action"])
@@ -124,3 +134,68 @@ def test_webhook_http_contract(tmp_path, monkeypatch, github_config, comment_pay
         assert client.post("/webhooks/github", content=body, headers=headers).status_code == 503
     finally:
         app.state.db.close()
+
+
+@pytest.mark.parametrize("mode", ["empty", "silent", "disabled", "invalid", "failure"])
+async def test_authorized_unprocessed_mentions_receive_one_durable_reply(
+        tmp_path, monkeypatch, clock, comment_payload, mode):
+    from elephant.config import GitHubConfig
+    from elephant.storage.schema import outbox
+
+    for key in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TEST_GITHUB_WEBHOOK", "webhook-secret")
+    config = GitHubConfig(enabled=True, bot_id="elephant-bot", repositories={"42": "acme/repo"},
+        sender_ids=("7",), owner_user_id="7", webhook_secret_env="TEST_GITHUB_WEBHOOK")
+    core = create_app(Settings(database=str(tmp_path / "replies.db"), github=config,
+        interactive_execution_enabled=mode != "disabled"), clock=clock, run_background=False).state.core
+    try:
+        if mode == "empty":
+            comment_payload["comment"]["body"] = "@elephant-bot"
+        accept_comment(config, core.settings.deployment_id, core.inbox, clock, *signed(comment_payload))
+        [event] = core.inbox.pending()
+        if mode == "silent":
+            core.save_state(event.conversation.key, mode="silent")
+        if mode in {"invalid", "failure"}:
+            async def broken(*args, **kwargs):
+                raise ValueError("invalid") if mode == "invalid" else RuntimeError("failed")
+            monkeypatch.setattr(core.knowledge, "prepare", broken)
+        await core.process(event)
+        await core.process(event)
+        with core.db.engine.connect() as conn:
+            [row] = conn.execute(select(outbox)).mappings().all()
+            envelope = json.loads(row["envelope_json"])
+            assert envelope["reply_context"]["permalink"] == comment_payload["comment"]["html_url"]
+            assert envelope["text"]
+            assert core.pre_send(OutboundEnvelope.model_validate_json(row["envelope_json"]))
+        from elephant.permissions import PermissionRule
+        core.permissions.upsert(PermissionRule(id="deny-source", effect="deny",
+            subject={"kind": "person", "adapter_instance_id": "github", "identity_namespace": "github.com",
+                     "user_id": "7"}, actions=("conversation.receive",)),
+            expected_version=core.permissions.policy_version, actor="fixture")
+        assert not core.pre_send(OutboundEnvelope.model_validate_json(row["envelope_json"]))
+    finally:
+        await core.stop()
+        core.db.close()
+
+
+async def test_github_control_arguments_exclude_permalink(tmp_path, monkeypatch, clock, comment_payload):
+    from elephant.config import GitHubConfig
+    for key in ("ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TEST_GITHUB_WEBHOOK", "webhook-secret")
+    config = GitHubConfig(enabled=True, bot_id="elephant-bot", repositories={"42": "acme/repo"},
+        sender_ids=("7",), owner_user_id="7", webhook_secret_env="TEST_GITHUB_WEBHOOK")
+    core = create_app(Settings(database=str(tmp_path / "commands.db"), github=config),
+        clock=clock, run_background=False).state.core
+    try:
+        comment_payload["comment"]["body"] = "@elephant-bot /mode silent"
+        accept_comment(config, core.settings.deployment_id, core.inbox, clock, *signed(comment_payload))
+        [event] = core.inbox.pending()
+        original = event.model_dump_json()
+        assert await core.command(event) == "已静默；发送 /resume 可恢复。"
+        assert core.state(event.conversation.key)["mode"] == "silent"
+        assert event.model_dump_json() == original
+    finally:
+        await core.stop()
+        core.db.close()

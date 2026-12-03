@@ -58,6 +58,8 @@ async def test_signed_github_runs_real_pi_task_tool_and_continues_isolated_sessi
 
     def model(request, runner):
         payload = json.loads(request.content)
+        instructions = "\n".join(str(item["content"]) for item in payload["messages"] if item["role"] in {"system", "developer"})
+        assert "name: pr-review" in instructions and "name: create-issue" in instructions
         model_requests.append(payload)
         claim = runner.claim
         run_requests[claim["run_id"]] = run_requests.get(claim["run_id"], 0) + 1
@@ -138,7 +140,9 @@ async def test_signed_github_runs_real_pi_task_tool_and_continues_isolated_sessi
             artifact = json.loads(child["result_json"])["artifacts"][0]
             assert (core.tasks.archive_root / artifact["id"]).read_text() == artifact_text
         posts = [request for request in github_calls if request.method == "POST"]
-        assert json.loads(posts[-1].content)["body"] == "Completed inspection: outputs/inspection.txt was created."
+        assert json.loads(posts[-1].content)["body"] == (
+            "[回复原评论](https://github.com/acme/repo/issues/12#issuecomment-123)\n\n"
+            "Completed inspection: outputs/inspection.txt was created.")
         assert posts[-1].url.path == "/repos/acme/repo/issues/12/comments"
         second = await turn(124, 12, "Continue our discussion")
         isolated = await turn(125, 13, "A separate issue")

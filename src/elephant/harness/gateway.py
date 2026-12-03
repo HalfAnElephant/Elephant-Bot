@@ -20,6 +20,8 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from elephant.adapters.deepseek import DeepSeekAPI
+from elephant.adapters.github.inbound import is_comment_event
+from elephant.adapters.github.skills import comment_guidance
 from elephant.adapters.hermes_skills import GUIDANCE as SKILLS_GUIDANCE
 from elephant.capabilities.gateway import ToolGateway, standard_registry
 from elephant.capabilities.types import Action, Capability, ToolContext
@@ -152,6 +154,9 @@ class RunGateway:
         self.system_prompt = assemble_prompt(claim.get("role", "worker"),
             purpose=claim.get("purpose", "work"), preferences=claim.get("context", {}).get("preferences", ""),
             skills_guidance=SKILLS_GUIDANCE, environment=claim.get("plan", {}).get("environment", "sandbox"))
+        if (claim.get("role") in {"leader", "worker"} and claim.get("purpose") != "compaction"
+                and is_comment_event(json.loads(claim.get("event_json") or "{}"))):
+            self.system_prompt += "\n\n" + comment_guidance()
         if self.documents:
             self.system_prompt += ("\n文档按需要调用 document.parse，可选择文字或图文解析。返回的 document_ref 用于后续读取，"
                 "交接和压缩时保留实际使用的引用。引用正文为空或无法读取时，调用 document.ocr 核验原件文字。"

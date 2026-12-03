@@ -44,6 +44,12 @@ class GitHubAdapter:
             return DeliveryCheck(allowed=False, reason="TARGET_DENIED")
         if envelope.official_content is not None:
             return DeliveryCheck(allowed=False, reason="INCOMPATIBLE_CONTENT")
+        reply = envelope.reply_context
+        if reply and (not re.fullmatch(r"[1-9][0-9]*", reply.platform_message_id)
+                or reply.permalink is not None and reply.permalink.casefold() not in {
+                    f"https://{config.host}/{config.repositories[match[1]]}/{kind}/{match[2]}#issuecomment-{reply.platform_message_id}".casefold()
+                    for kind in ("issues", "pull")}):
+            return DeliveryCheck(allowed=False, reason="INVALID_REPLY_CONTEXT")
         subject = PermissionSubject.from_refs(target, envelope.requester)
         if (not self.permissions.check(subject, "notification.send", "conversation:" + target.key).allowed
                 or not self.permissions.check(subject, "github.issue.comment",
@@ -97,9 +103,15 @@ class GitHubAdapter:
             if not allowed:
                 return SendReceipt(state="FAILED", error_code="AUTHORIZATION_CHANGED")
         try:
+            text = envelope.text
+            if envelope.reply_context:
+                permalink = envelope.reply_context.permalink or (
+                    f"https://{self.config.host}/{repository}/issues/{number}"
+                    f"#issuecomment-{envelope.reply_context.platform_message_id}")
+                text = f"[回复原评论]({permalink})\n\n{text}"
             response = await self.client.post(
                 f"https://api.github.com/repos/{repository}/issues/{number}/comments",
-                headers=headers, json={"body": envelope.text}, follow_redirects=False)
+                headers=headers, json={"body": text}, follow_redirects=False)
         except httpx.HTTPError:
             # A transport failure can occur after GitHub committed the comment.
             return SendReceipt(state="UNKNOWN", error_code="GITHUB_SEND_UNCERTAIN")

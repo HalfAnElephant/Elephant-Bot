@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import func, insert, or_, select, update
 
+from elephant.capabilities.github import authorize_webhook_review
 from elephant.credentials_env import credential_env
 from elephant.domain import InboundEvent, MediaSegment, OutboundEnvelope, stable_id
 from elephant.domain.agents import TaskInputSpec
@@ -84,6 +85,9 @@ class LeaderRuntime:
                     root["goal_revision"] != claim["basis_goal_revision"] and not ending_wait):
                 raise PermissionError("Leader target version is no longer current")
         action = payload.get("action", "task.execute")
+        authorize_webhook_review(event.model_dump(mode="json"), action, payload.get("resources") or ())
+        if root_id:
+            authorize_webhook_review(json.loads(root["event_json"]), action, payload.get("resources") or ())
         if claim["purpose"] == "compaction":
             if payload.get("effect", "read") != "read" or action not in {"task.execute", "model.request"}:
                 raise PermissionError("maintenance cannot execute business tools")

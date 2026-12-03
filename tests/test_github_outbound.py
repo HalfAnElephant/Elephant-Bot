@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from elephant.adapters.github.adapter import GitHubAdapter
-from elephant.domain import ConversationRef, OutboundEnvelope, PrincipalRef, Surface
+from elephant.domain import ConversationRef, OutboundEnvelope, PrincipalRef, ReplyContext, Surface
 from elephant.outbox.service import Outbox
 from elephant.permissions import PermissionPolicy, PermissionService
 from elephant.storage.schema import outbox
@@ -46,6 +46,35 @@ async def test_scoped_comment_uses_verified_explicit_bot(clock, monkeypatch):
     assert receipt.state == "SENT" and receipt.platform_message_id == "123"
     assert len(calls) == 3
     await outgoing.client.aclose()
+
+
+@pytest.mark.parametrize("kind", ["issues", "pull"])
+async def test_reply_references_original_comment(clock, monkeypatch, kind):
+    posts = []
+
+    def transport(request):
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"login": "robot"})
+        if request.method == "GET":
+            return httpx.Response(200, json={"id": 1, "full_name": "owner/repo"})
+        posts.append(request)
+        return httpx.Response(201, json={"id": 124})
+
+    outgoing = adapter(clock, monkeypatch, transport)
+    url = f"https://github.com/Owner/Repo/{kind}/12#issuecomment-123"
+    envelope = delivery(clock).model_copy(update={"reply_context": ReplyContext(
+        platform_message_id="123", permalink=url)})
+    try:
+        assert (await outgoing.send(envelope)).state == "SENT"
+        import json
+        assert json.loads(posts[0].content)["body"] == f"[回复原评论]({url})\n\n**Done**"
+        assert envelope.text == "**Done**"
+        forged = envelope.model_copy(update={"reply_context": ReplyContext(
+            platform_message_id="123", permalink="https://evil.invalid/")})
+        assert (await outgoing.send(forged)).error_code == "INVALID_REPLY_CONTEXT"
+        assert len(posts) == 1
+    finally:
+        await outgoing.client.aclose()
 
 
 @pytest.mark.parametrize("change", ["disabled", "repository", "sender", "namespace", "policy", "bot", "credential"])
@@ -143,3 +172,19 @@ async def test_repository_name_reuse_cannot_retarget_delivery(clock, monkeypatch
     assert receipt.state == "FAILED" and receipt.error_code == "GITHUB_REPOSITORY_MISMATCH"
     assert all(request.method == "GET" for request in calls)
     await outgoing.client.aclose()
+
+
+def test_identical_results_for_separate_mentions_are_not_superseded(db, clock):
+    queue = Outbox(db, clock)
+    envelope = delivery(clock)
+    with db.transaction() as connection:
+        for comment_id in ("123", "124"):
+            queue.enqueue_text(connection, target=envelope.target, text="Done", origin_kind="chat",
+                origin_id="turn:session:" + comment_id, requester=envelope.requester, purpose="result",
+                reply_context=ReplyContext(platform_message_id=comment_id))
+    with db.engine.connect() as connection:
+        assert list(connection.scalars(select(outbox.c.state))) == ["PENDING", "PENDING"]
+
+
+def test_optional_permalink_preserves_existing_serialized_reply_context():
+    assert "permalink" not in ReplyContext(platform_message_id="123").model_dump()

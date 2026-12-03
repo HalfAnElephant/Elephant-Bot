@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import func, insert, select, update
 
+from elephant.capabilities.github import authorize_webhook_review
 from elephant.domain.execution import ExecutionPlan, RunBudget, TaskGoal, WaitCondition
 from elephant.domain.messages import AccessContext, InboundEvent, Surface
 from elephant.domain.tasks import TaskResult, validate_user_facing_text
@@ -406,6 +407,7 @@ class TaskService:
             if public_answer_events:
                 c.execute(insert(stream_runs).values(run_id=run_id, task_id=row["id"], state="ACTIVE", cursor_seq=0))
             return {
+                **({"event_json": row["event_json"]} if event.conversation.surface == Surface.GITHUB_ISSUE else {}),
                 "public_answer_events": public_answer_events,
                 "repository": repository,
                 "host": host,
@@ -1125,6 +1127,7 @@ class TaskService:
             action = payload.get("action", "task.execute")
             resources = payload.get("resources") or [payload.get("resource", "task:" + task["id"])]
             context = json.loads(task["context_json"])
+            authorize_webhook_review(json.loads(task["event_json"]), action, resources)
             access = self._access_for(task)
             if hasattr(self, "graph"):
                 self.graph.check_authority(c, task, payload)

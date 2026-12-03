@@ -25,6 +25,18 @@ def _id(value):
     return str(value)
 
 
+def is_comment_event(event: dict) -> bool:
+    """Recognize persisted webhook input, excluding scheduled copies of its conversation."""
+    ref = event.get("conversation") or {}
+    principal = event.get("principal") or {}
+    repo, _, number = ref.get("remote_conversation_id", "").partition("#")
+    message = event.get("platform_message_id", "")
+    return (ref.get("surface") == "github_issue" and principal.get("identity_namespace") == "github.com"
+            and event.get("event_type") == "message.created" and repo.isdecimal() and number.isdecimal()
+            and message.isdecimal() and event.get("event_id") == stable_id("github-issue-comment",
+                ref["deployment_id"], ref["adapter_instance_id"], repo, message))
+
+
 def accept_comment(config, deployment_id, incoming, clock, body, headers):
     secret = credential_env(config.webhook_secret_env, "")
     signature = headers.get("x-hub-signature-256", "")
@@ -58,7 +70,7 @@ def accept_comment(config, deployment_id, incoming, clock, body, headers):
     text = comment["body"]
     if not isinstance(text, str):
         raise TypeError("invalid GitHub comment body")
-    match = re.match(r"^ {0,3}@" + re.escape(config.bot_id) + r"(?:\s+)(\S[\s\S]*)$", text.lstrip("\r\n"), re.IGNORECASE)
+    match = re.match(r"^ {0,3}@" + re.escape(config.bot_id) + r"(?:\s+([\s\S]*))?$", text.lstrip("\r\n"), re.IGNORECASE)
     if not match:
         return {"accepted": False, "reason": "not_addressed"}
     number, comment_id = _id(issue["number"]), _id(comment["id"])
@@ -73,10 +85,10 @@ def accept_comment(config, deployment_id, incoming, clock, body, headers):
     event_id = stable_id("github-issue-comment", deployment_id, config.instance_id, repository_id, comment_id)
     event = InboundEvent(event_id=event_id, platform_event_id=comment_id, event_type="message.created",
         conversation=ref, principal=PrincipalRef(adapter_instance_id=config.instance_id,
-            identity_namespace="github.com", remote_user_id=sender_id),
+            identity_namespace=config.host, remote_user_id=sender_id),
         platform_message_id=comment_id, occurred_at=stamp, received_at=clock.now(),
-        segments=(TextSegment(text=match[1].strip() + "\n\n" + permalink),), mentions_bot=True,
+        segments=(TextSegment(text=(match[1] or "").strip() + "\n\n" + permalink),), mentions_bot=True,
         observation_mode=ObservationMode.MENTIONS_ONLY,
-        reply_context=ReplyContext(platform_message_id=comment_id), trace_id=event_id)
+        reply_context=ReplyContext(platform_message_id=comment_id, permalink=permalink), trace_id=event_id)
     event, accepted = incoming.accept(event)
     return {"accepted": accepted, "event_id": event.event_id}

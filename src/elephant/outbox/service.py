@@ -48,7 +48,8 @@ class Outbox:
         old = c.execute(select(outbox.c.id).where(outbox.c.dedupe_key == key)).scalar()
         if old:
             return old
-        if (envelope.origin_kind == "chat" and envelope.purpose == "result" and not envelope.fixed_publication
+        if (envelope.target.surface != Surface.GITHUB_ISSUE
+                and envelope.origin_kind == "chat" and envelope.purpose == "result" and not envelope.fixed_publication
                 and envelope.origin_id.startswith("turn:")):
             prefix = ":".join(envelope.origin_id.split(":", 2)[:2]) + ":"
             c.execute(update(outbox).where(outbox.c.conversation_id == envelope.target.key,
