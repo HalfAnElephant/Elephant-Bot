@@ -432,8 +432,8 @@ async def test_inline_review_requires_readback_of_every_comment(context):
         await verifier.prepare(context, action, arguments)
 
 
-@pytest.mark.parametrize("command,action", [("/approve", "approve"), ("/request-changes", "request_changes")])
-def test_webhook_verdict_is_explicit_and_bound_to_origin_pr(command, action):
+@pytest.mark.parametrize("command,action", [("没问题的话就批准吧", "approve"), ("请正式要求修改", "request_changes")])
+def test_natural_language_webhook_verdict_is_bound_to_origin_pr(command, action):
     from elephant.capabilities.github import authorize_webhook_review
     from elephant.domain import stable_id
 
@@ -446,11 +446,6 @@ def test_webhook_verdict_is_explicit_and_bound_to_origin_pr(command, action):
     resources = ("repo:github.com/owner/repo", "pr:github.com/owner/repo#7")
     name = "github.pr.review." + action
     authorize_webhook_review(event, name, resources)
-    for body in ("Please approve", "> " + command, "Review please\n" + command, command + " if safe"):
-        event["segments"][0]["text"] = body
-        with pytest.raises(PermissionError, match="explicit first-line"):
-            authorize_webhook_review(event, name, resources)
-    event["segments"][0]["text"] = command
     with pytest.raises(PermissionError, match="originating PR"):
         authorize_webhook_review(event, name, (resources[0], "pr:github.com/owner/repo#8"))
     event["event_id"] = "scheduled-copy"

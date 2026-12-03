@@ -334,20 +334,14 @@ def authorize_webhook_review(event, action, resources):
     """A webhook comment may choose a verdict only for its own PR."""
     from elephant.adapters.github.inbound import is_comment_event
 
-    verdict = {"github.pr.review.approve": "/approve",
-               "github.pr.review.request_changes": "/request-changes"}.get(action)
-    if not verdict or not is_comment_event(event):
+    if action not in {"github.pr.review.approve", "github.pr.review.request_changes"} or not is_comment_event(event):
         return
-    text = next((segment.get("text", "") for segment in event.get("segments", ())
-                 if segment.get("type") == "text"), "")
     permalink = (event.get("reply_context") or {}).get("permalink") or ""
     target = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)#issuecomment-\d+", permalink)
     expected = ({f"repo:github.com/{target[1].lower()}",
                  f"pr:github.com/{target[1].lower()}#{target[2]}"} if target else set())
-    if (not text.splitlines() or text.splitlines()[0].strip() != verdict or not expected
-            or set(resources) != expected):
-        raise PermissionError("GitHub webhook verdict requires an explicit first-line " + verdict
-                              + " command and the originating PR")
+    if not expected or set(resources) != expected:
+        raise PermissionError("GitHub webhook verdict is restricted to the originating PR")
 
 
 class GitHubCLI:
