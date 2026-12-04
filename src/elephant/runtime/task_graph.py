@@ -22,6 +22,19 @@ class TaskGraph:
     def __init__(self, service, settings):
         self.service, self.db, self.clock, self.settings = service, service.db, service.clock, settings
 
+    @staticmethod
+    def incomplete_work(descendants):
+        work = {child["id"]: child for child in descendants if child["kind"] == "work"}
+        reworked = set()
+        for child in work.values():
+            if child["state"] == "SUCCEEDED":
+                previous = child["rework_of_task_id"]
+                while previous in work and previous not in reworked:
+                    reworked.add(previous)
+                    previous = work[previous]["rework_of_task_id"]
+        return [child for task_id, child in work.items()
+                if task_id not in reworked and child["state"] != "SUCCEEDED"]
+
     def event(self, conn, task, kind, payload, *, attempt_id=None, event_id=None, wake=False):
         event_id = event_id or str(uuid4())
         previous = conn.execute(select(agent_events).where(agent_events.c.id == event_id)).mappings().first()
@@ -182,6 +195,7 @@ class TaskGraph:
         parent_plan = ExecutionPlan.model_validate_json(parent["plan_json"])
         if parent["kind"] != "goal" and parent_plan.environment == "sandbox" and environment == "host":
             raise PermissionError("sandbox Worker cannot delegate host execution")
+        previous = None
         if spec.rework_of_task_id:
             previous = conn.execute(select(tasks).where(tasks.c.id == spec.rework_of_task_id,
                 tasks.c.root_task_id == root["id"], tasks.c.state.in_(TERMINAL))).mappings().first()
@@ -199,9 +213,12 @@ class TaskGraph:
         context["key"] = str(uuid4())
         task_id = str(uuid4())
         plan = ExecutionPlan.model_validate_json(root["plan_json"]).model_copy(update={"environment": environment})
+        previous_goal = (json.loads(previous["goal_json"]) if previous and root_context.get("schedule_fire_id")
+                         and not root_context.get("memory_replan") else {})
         child = self.service.new_task(task_id, event, access,
             TaskGoal(text=spec.goal, requested_actions=tuple(root_context.get("dispatch_spec", {}).get("requested_actions", ())),
-                success_checks=spec.success_checks, requested_outputs=spec.requested_outputs),
+                success_checks=tuple(dict.fromkeys((*previous_goal.get("success_checks", ()), *spec.success_checks))),
+                requested_outputs=tuple(dict.fromkeys((*previous_goal.get("requested_outputs", ()), *spec.requested_outputs)))),
             plan, context=context)
         child.update(source="child:" + stable_id(parent["id"], spec.delegation_key), kind=spec.mode,
             owner_id=root["owner_id"], root_task_id=root["id"], parent_task_id=parent["id"],

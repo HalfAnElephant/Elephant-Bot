@@ -218,7 +218,7 @@ async def test_incomplete_worker_artifacts_cannot_complete_scheduled_root(runtim
     final = runtime.sessions.claim("leader")
     assert final["purpose"] == "attention"
     if takeover == "none":
-        for status in ("completed", "partial", "failed"):
+        for status in ("completed",):
             preflight = await runtime.leader.invoke("validate-result-refs",
                 (final["run_id"], final["fencing_token"], "leader"), {"status": status})
             assert preflight["accepted"] is False and preflight["verified_status"] == "blocked"
@@ -247,7 +247,7 @@ async def test_incomplete_worker_artifacts_cannot_complete_scheduled_root(runtim
         row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
         result = json.loads(row["result_json"])
         assert row["state"] == ("SUCCEEDED" if takeover == "verified" else "BLOCKED")
-        if takeover != "verified":
+        if takeover != "verified" and reported_status == "completed":
             assert ("1 项受阻" if worker_status == "blocked" else "1 项仅部分完成") in result["summary"]
             assert "尚无可核验的接管或返工结果" in result["summary"]
         assert result["artifacts"] == ([verified] if takeover == "verified" else [])
@@ -270,3 +270,58 @@ async def test_incomplete_worker_artifacts_cannot_complete_scheduled_root(runtim
         assert selected["summary"] == json.loads(delivery["envelope_json"])["text"]
         assert delivery["next_attempt_at"] is None
         assert len(calls) == 1 and selected["summary"].startswith("目前有1 项受阻")
+
+
+@pytest.mark.parametrize("status", ["partial", "blocked", "failed"])
+async def test_scheduled_incomplete_report_preserves_facts_and_status(runtime, status):
+    root = root_goal(runtime)
+    with runtime.db.transaction() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        conn.execute(update(tasks).where(tasks.c.id == row["id"]).values(
+            context_json=json.dumps(json.loads(row["context_json"]) | {"schedule_fire_id": "fire"})))
+    worker = runtime.service.claim("worker")
+    runtime.service.submit(worker["run_id"], worker["fencing_token"], "worker",
+        {"status": "blocked", "summary": "日志尚未回写", "agent_authored": False})
+    claim = runtime.sessions.claim("leader")
+    facts = "六项检查已核验，日志尚未回写。"
+    assert (await runtime.leader.invoke("validate-result-refs",
+        (claim["run_id"], claim["fencing_token"], "leader"), {"status": status}))["accepted"]
+    complete_with_refs(runtime, claim, status, summary=facts)
+    with runtime.db.engine.connect() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        assert row["state"] == status.upper()
+        assert json.loads(row["result_json"])["summary"] == facts
+
+
+def test_scheduled_rejected_completion_preserves_successful_child_facts(runtime):
+    from elephant.domain.tasks import TaskResult
+    facts = "六项检查通过；日志尚未回写。"
+    descendants = [{"id": "original", "kind": "work", "state": "BLOCKED", "rework_of_task_id": None},
+                   {"id": "inspection", "kind": "work", "state": "SUCCEEDED", "rework_of_task_id": None}]
+    children = {"original": {"limitations": ["日志尚未回写"]}, "inspection": {"summary": facts}}
+    with runtime.db.engine.connect() as conn:
+        result = runtime.leader._verify_scheduled_completion(conn, {}, descendants, children,
+            TaskResult(status="completed", summary="已全部完成"))
+    assert result.status == "blocked"
+    assert facts in result.summary and "日志尚未回写" in result.limitations
+    assert "已全部完成" not in result.summary
+
+
+def test_scheduled_missing_log_keeps_inspection_facts(runtime):
+    root = root_goal(runtime)
+    worker = worker_complete(runtime)
+    with runtime.db.transaction() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        conn.execute(update(tasks).where(tasks.c.id == row["id"]).values(
+            context_json=json.dumps(json.loads(row["context_json"]) | {"schedule_fire_id": "fire"}),
+            goal_json=json.dumps(json.loads(row["goal_json"]) | {"requested_outputs": ["outputs/ops-log.md"]})))
+        conn.execute(update(tasks).where(tasks.c.id == worker["task_id"]).values(
+            result_json=TaskResult(status="completed", summary="六项检查通过。").model_dump_json()))
+    claim = runtime.sessions.claim("leader")
+    leader_complete(runtime, claim, "已全部完成")
+    with runtime.db.engine.connect() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        result = json.loads(row["result_json"])
+    assert row["state"] == "BLOCKED"
+    assert "outputs/ops-log.md" in result["summary"] and "六项检查通过" in result["summary"]
+    assert "已全部完成" not in result["summary"]

@@ -63,11 +63,11 @@ async def test_reply_references_original_comment(clock, monkeypatch, kind):
     outgoing = adapter(clock, monkeypatch, transport)
     url = f"https://github.com/Owner/Repo/{kind}/12#issuecomment-123"
     envelope = delivery(clock).model_copy(update={"reply_context": ReplyContext(
-        platform_message_id="123", permalink=url)})
+        platform_message_id="123", permalink=url, quote_text="@robot Review this.\n\nCheck **tests**.")})
     try:
         assert (await outgoing.send(envelope)).state == "SENT"
         import json
-        assert json.loads(posts[0].content)["body"] == f"[回复原评论]({url})\n\n**Done**"
+        assert json.loads(posts[0].content)["body"] == "> @robot Review this.\n>\n> Check **tests**.\n\n**Done**"
         assert envelope.text == "**Done**"
         forged = envelope.model_copy(update={"reply_context": ReplyContext(
             platform_message_id="123", permalink="https://evil.invalid/")})

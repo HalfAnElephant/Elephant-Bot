@@ -115,6 +115,7 @@ Segment = Annotated[
 class ReplyContext(DTO):
     platform_message_id: str
     permalink: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    quote_text: str | None = Field(default=None, exclude_if=lambda value: value is None)
     source: Literal["message", "interaction"] = "message"
     expires_at: datetime | None = None
     event_id: str | None = None

@@ -141,7 +141,7 @@ async def test_signed_github_runs_real_pi_task_tool_and_continues_isolated_sessi
             assert (core.tasks.archive_root / artifact["id"]).read_text() == artifact_text
         posts = [request for request in github_calls if request.method == "POST"]
         assert json.loads(posts[-1].content)["body"] == (
-            "[回复原评论](https://github.com/acme/repo/issues/12#issuecomment-123)\n\n"
+            "> @elephant-bot Inspect the configured project\n\n"
             "Completed inspection: outputs/inspection.txt was created.")
         assert posts[-1].url.path == "/repos/acme/repo/issues/12/comments"
         second = await turn(124, 12, "Continue our discussion")

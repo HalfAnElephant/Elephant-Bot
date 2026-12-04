@@ -83,12 +83,16 @@ def accept_comment(config, deployment_id, incoming, clock, body, headers):
                           bot_identity_id=config.bot_id, surface=Surface.GITHUB_ISSUE,
                           remote_conversation_id=f"{repository_id}#{number}")
     event_id = stable_id("github-issue-comment", deployment_id, config.instance_id, repository_id, comment_id)
+    quote_text = text.strip()
+    if len(quote_text) > 4000:
+        quote_text = quote_text[:4000].rstrip() + "…"
     event = InboundEvent(event_id=event_id, platform_event_id=comment_id, event_type="message.created",
         conversation=ref, principal=PrincipalRef(adapter_instance_id=config.instance_id,
             identity_namespace=config.host, remote_user_id=sender_id),
         platform_message_id=comment_id, occurred_at=stamp, received_at=clock.now(),
         segments=(TextSegment(text=(match[1] or "").strip() + "\n\n" + permalink),), mentions_bot=True,
         observation_mode=ObservationMode.MENTIONS_ONLY,
-        reply_context=ReplyContext(platform_message_id=comment_id, permalink=permalink), trace_id=event_id)
+        reply_context=ReplyContext(platform_message_id=comment_id, permalink=permalink, quote_text=quote_text),
+        trace_id=event_id)
     event, accepted = incoming.accept(event)
     return {"accepted": accepted, "event_id": event.event_id}

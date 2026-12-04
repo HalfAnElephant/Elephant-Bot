@@ -104,11 +104,11 @@ class GitHubAdapter:
                 return SendReceipt(state="FAILED", error_code="AUTHORIZATION_CHANGED")
         try:
             text = envelope.text
-            if envelope.reply_context:
-                permalink = envelope.reply_context.permalink or (
-                    f"https://{self.config.host}/{repository}/issues/{number}"
-                    f"#issuecomment-{envelope.reply_context.platform_message_id}")
-                text = f"[回复原评论]({permalink})\n\n{text}"
+            if envelope.reply_context and envelope.reply_context.quote_text:
+                quote = "\n".join(
+                    f"> {line}" if line else ">" for line in envelope.reply_context.quote_text.splitlines()
+                )
+                text = f"{quote}\n\n{text}"
             response = await self.client.post(
                 f"https://api.github.com/repos/{repository}/issues/{number}/comments",
                 headers=headers, json={"body": text}, follow_redirects=False)
