@@ -188,3 +188,40 @@ async def test_takeover_waits_for_job_even_before_cancellation_is_registered(run
     with runtime.db.transaction() as conn:
         conn.execute(update(jobs).where(jobs.c.id == "old-job").values(state="EXITED", stopped_at=now))
     assert (await tool(runtime, attention, "tasks.take_over"))["takeover"]
+
+
+async def test_scheduled_recovery_requires_linked_rework(runtime):
+    root, failed, attention = failed_attention(runtime)
+    with runtime.db.transaction() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        conn.execute(update(tasks).where(tasks.c.id == row["id"]).values(
+            context_json=json.dumps(json.loads(row["context_json"]) | {"schedule_fire_id": "fire"})))
+        previous = conn.execute(select(tasks).where(tasks.c.id == failed["task_id"])).mappings().one()
+        conn.execute(update(tasks).where(tasks.c.id == previous["id"]).values(
+            goal_json=json.dumps(json.loads(previous["goal_json"]) | {
+                "requested_outputs": ["outputs/log.md"], "success_checks": ["artifact"]})))
+    with pytest.raises(PermissionError, match="rework_of_task_id"):
+        await tool(runtime, attention, "tasks.spawn", {
+            "goal": "在主机补查六项", "environment": "host", "delegation_key": "retry"})
+    retry = await tool(runtime, attention, "tasks.spawn", {
+        "goal": "补查六项并完成日志回写", "environment": "host", "delegation_key": "retry",
+        "rework_of_task_id": failed["task_id"]})
+    with runtime.db.engine.connect() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == retry["task_id"])).mappings().one()
+        goal = json.loads(row["goal_json"])
+        assert goal["requested_outputs"] == ["outputs/log.md"]
+        assert goal["success_checks"] == ["artifact"]
+        handoff = runtime.service.graph.input_handoff(conn, row)
+        assert handoff[0]["task_id"] == failed["task_id"]
+
+
+@pytest.mark.parametrize("state", ["SUCCEEDED", "RUNNING"])
+async def test_scheduled_attention_without_stopped_failure_can_spawn_independent_work(runtime, state):
+    root, worker, attention = failed_attention(runtime)
+    with runtime.db.transaction() as conn:
+        row = conn.execute(select(tasks).where(tasks.c.id == root["task_id"])).mappings().one()
+        conn.execute(update(tasks).where(tasks.c.id == row["id"]).values(
+            context_json=json.dumps(json.loads(row["context_json"]) | {"schedule_fire_id": "fire"})))
+        conn.execute(update(tasks).where(tasks.c.id == worker["task_id"]).values(state=state))
+    child = await tool(runtime, attention, "tasks.spawn", {"goal": "独立检查", "delegation_key": "new"})
+    assert child["state"] == "QUEUED"

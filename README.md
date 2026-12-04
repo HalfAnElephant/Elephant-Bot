@@ -196,3 +196,5 @@ uv run ruff check src tests evals scripts
 凭据、有效配置、数据库、原生 Session 和产物应放在仓库外并限制权限；提交前检查实际文件。管理员令牌仅保存在页面内存。远程管理使用 SSH 转发或受保护的 HTTPS 入口，勿公开内部能力网关。
 
 原创代码采用 AGPL-3.0-only。网络部署应提供对应源码入口（`source_url`）。第三方代码与锁定版本见 [第三方说明](THIRD_PARTY_NOTICES.md) 和 [版本锁定](upstreams.lock.yaml)。
+
+通过 [GitHub 评论接入说明](docs/operations/github-comments.md) 配置专用账号、仓库和允许唤醒 leader 的用户。

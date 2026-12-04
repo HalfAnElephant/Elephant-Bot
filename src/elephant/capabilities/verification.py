@@ -95,6 +95,12 @@ class GitHubVerifier:
             raise ValueError("GitHub comment readback was not a complete paginated list")
         return [item for page in pages for item in page]
 
+    async def _reviews(self, context, repository, number):
+        pages = await self._api(context, f"repos/{repository}/pulls/{number}/reviews?per_page=100", paginate=True)
+        if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+            raise ValueError("GitHub review readback was not a complete paginated list")
+        return [item for page in pages for item in page]
+
     async def _prepare_dispatch(self, context, arguments, observation):
         argv = normalize_argv(arguments["argv"])
         repository = observation["repository"]
@@ -158,12 +164,24 @@ class GitHubVerifier:
         if number and repository and (".review." in action.name or action.name == "github.pr.merge"):
             pull = await self._api(context, f"repos/{repository}/pulls/{number}")
             observation.update(number=number, head_sha=pull["head"]["sha"])
-            expected = arguments.get("reviewed_head_sha")
-            if expected and expected != pull["head"]["sha"]:
+            argv = normalize_argv(arguments["argv"])
+            payload = api_payload(argv, arguments.get("stdin", "")) if argv[:1] == ["api"] else {}
+            expected = (arguments.get("reviewed_head_sha"), (payload or {}).get("commit_id"))
+            if any(value and value != pull["head"]["sha"] for value in expected):
                 raise ValueError("PR head changed since the reviewed observation")
             if ".review." in action.name:
-                reviews = await self._api(context, f"repos/{repository}/pulls/{number}/reviews?per_page=100")
+                reviews = await self._reviews(context, repository, number)
                 observation["review_ids"] = [review["id"] for review in reviews]
+                comments = (payload or {}).get("comments", [])
+                if not isinstance(comments, list) or any(not isinstance(item, dict) for item in comments):
+                    raise ValueError("review comments must be an array of inline comment objects")
+                for item in comments:
+                    if (not isinstance(item.get("body"), str) or not item["body"].strip()
+                            or not isinstance(item.get("path"), str) or not item["path"]
+                            or not isinstance(item.get("line"), int) or isinstance(item["line"], bool)
+                            or item["line"] < 1 or item.get("side") not in {"LEFT", "RIGHT"}):
+                        raise ValueError("inline review comments require body, path, positive line and LEFT/RIGHT side")
+                observation["inline_comments"] = comments
         if action.name == "github.run.rerun" and number and repository:
             run = await self._api(context, f"repos/{repository}/actions/runs/{number}")
             observation.update(number=number, run_attempt=run["run_attempt"])
@@ -247,7 +265,7 @@ class GitHubVerifier:
                 **({"comment": confirmed} if confirmed else {}),
             }
         if ".review." in action.name and number:
-            reviews = await self._api(context, f"repos/{repository}/pulls/{number}/reviews?per_page=100")
+            reviews = await self._reviews(context, repository, number)
             state = {"approve": "APPROVED", "request_changes": "CHANGES_REQUESTED", "comment": "COMMENTED"}.get(
                 action.name.rsplit(".", 1)[-1])
             candidates = [review for review in reviews if review["id"] not in pre.get("review_ids", [])
@@ -259,8 +277,27 @@ class GitHubVerifier:
                 candidates = [review for review in candidates if (review.get("body") or "").strip() == body.strip()]
             if len(candidates) != 1:
                 return None
+            inline = pre.get("inline_comments", [])
+            confirmed = []
+            if inline:
+                pages = await self._api(context,
+                    f"repos/{repository}/pulls/{number}/reviews/{candidates[0]['id']}/comments?per_page=100", paginate=True)
+                if not isinstance(pages, list) or any(not isinstance(page, list) for page in pages):
+                    return None
+                confirmed = [item for page in pages for item in page]
+                if len(confirmed) != len(inline):
+                    return None
+                remaining = list(confirmed)
+                for expected in inline:
+                    match = next((item for item in remaining if all(item.get(key) == value for key, value in expected.items())
+                        and item.get("pull_request_review_id") == candidates[0]["id"]
+                        and item.get("commit_id") == pre["head_sha"]
+                        and item.get("user", {}).get("login", "").casefold() == actor.casefold()), None)
+                    if match is None:
+                        return None
+                    remaining.remove(match)
             pull = await self._api(context, f"repos/{repository}/pulls/{number}")
-            return "VERIFIED", {**data, "review": candidates[0], "reviewed_head_sha": pre["head_sha"],
+            return "VERIFIED", {**data, "review": candidates[0], "inline_comments": confirmed, "reviewed_head_sha": pre["head_sha"],
                                 "current_head_sha": pull["head"]["sha"],
                                 "head_changed": pull["head"]["sha"] != pre["head_sha"]}
         if action.name == "github.pr.merge" and number:

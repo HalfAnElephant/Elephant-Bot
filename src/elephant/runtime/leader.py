@@ -9,6 +9,7 @@ from pathlib import Path
 
 from sqlalchemy import func, insert, or_, select, update
 
+from elephant.capabilities.github import authorize_webhook_review
 from elephant.credentials_env import credential_env
 from elephant.domain import InboundEvent, MediaSegment, OutboundEnvelope, stable_id
 from elephant.domain.agents import TaskInputSpec
@@ -84,6 +85,9 @@ class LeaderRuntime:
                     root["goal_revision"] != claim["basis_goal_revision"] and not ending_wait):
                 raise PermissionError("Leader target version is no longer current")
         action = payload.get("action", "task.execute")
+        authorize_webhook_review(event.model_dump(mode="json"), action, payload.get("resources") or ())
+        if root_id:
+            authorize_webhook_review(json.loads(root["event_json"]), action, payload.get("resources") or ())
         if claim["purpose"] == "compaction":
             if payload.get("effect", "read") != "read" or action not in {"task.execute", "model.request"}:
                 raise PermissionError("maintenance cannot execute business tools")
@@ -459,6 +463,13 @@ class LeaderRuntime:
                 raise PermissionError("rework requires a bound decision turn before takeover")
             root = conn.execute(select(tasks).where(tasks.c.id == root_id)).mappings().one()
             if operation == "tasks.spawn":
+                if (purpose == "attention" and json.loads(root["context_json"]).get("schedule_fire_id")
+                        and args.get("mode", "work") == "work" and not args.get("rework_of_task_id")
+                        and not conn.scalar(select(tasks.c.id).where(tasks.c.parent_task_id == root_id,
+                            tasks.c.delegation_key == args.get("delegation_key")).limit(1))):
+                    children = conn.execute(select(tasks).where(tasks.c.parent_task_id == root_id)).mappings().all()
+                    if any(child["state"] in TERMINAL for child in graph.incomplete_work(children)):
+                        raise PermissionError("scheduled recovery requires rework_of_task_id linking the stopped work")
                 return graph.spawn(conn, root, args, access)
             return graph.wait(conn, root, args, run["id"])
         ref = args.get("task_ref")
@@ -835,6 +846,10 @@ class LeaderRuntime:
                         missing = sorted(set(root_goal.get("requested_outputs", [])) - {a.relative_path for a in result.artifacts})
                         if missing:
                             reason = f"任务未完成：有{len(missing)}个要求的输出文件未生成或未能核验。"
+                            if scheduled_report:
+                                reason = self._scheduled_summary(
+                                    "任务未完成：以下输出文件未生成或未能核验：" + "、".join(missing),
+                                    descendants, child_results)
                             result = result.model_copy(update={"status": "blocked", "summary": reason,
                                 "agent_authored": False, "limitations": (*result.limitations,
                                     *("missing requested output: " + path for path in missing))})
@@ -853,7 +868,7 @@ class LeaderRuntime:
                     if claim.get("public_answer_events"):
                         self.core.stream_delivery.hold_result(conn, run_id, "task", notice["notification_id"])
                     model = self.core.settings.model
-                    if (scheduled_report and result.status == "blocked" and result.summary != original_summary
+                    if (scheduled_report and result.status == "blocked" and "\n" not in result.summary and result.summary != original_summary
                             and model.endpoint and model.model and credential_env(model.api_key_env)):
                         conn.execute(update(outbox).where(outbox.c.origin_kind == "task",
                             outbox.c.origin_id == notice["notification_id"],
@@ -861,6 +876,10 @@ class LeaderRuntime:
                                 next_attempt_at=(self.clock.now() + timedelta(seconds=3)).isoformat()))
             elif newer_result:
                 pass  # The queued Worker event wakes a new turn with the current snapshot.
+            elif (claim["purpose"] in {"progress", "attention"} and target
+                    and json.loads(target["context_json"]).get("schedule_fire_id")
+                    and not self.service._silent_schedule(target)):
+                pass  # Scheduled recovery stays internal until a question or final result.
             elif claim["purpose"] in {"progress", "question", "attention"} and result.agent_authored:
                 purpose = "question" if claim["purpose"] == "question" else "progress"
                 notice = self.service._notification(conn, target, run_id, result.summary, purpose,
@@ -905,17 +924,14 @@ class LeaderRuntime:
         self.service.wakeup.set()
         return {"state": "FINISHED"}
 
+    @staticmethod
+    def _scheduled_summary(reason, descendants, child_results):
+        facts = dict.fromkeys(child_results[child["id"]].get("summary", "") for child in descendants
+                             if child["kind"] == "work" and child["state"] == "SUCCEEDED")
+        return "\n".join((reason, *(fact for fact in facts if fact)))[:10000]
+
     def _verify_scheduled_completion(self, conn, claim, descendants, child_results, result):
-        work = {child["id"]: child for child in descendants if child["kind"] == "work"}
-        reworked = set()
-        for child in work.values():
-            if child["state"] == "SUCCEEDED":
-                previous = child["rework_of_task_id"]
-                while previous in work and previous not in reworked:
-                    reworked.add(previous)
-                    previous = work[previous]["rework_of_task_id"]
-        incomplete = [child for task_id, child in work.items()
-                      if task_id not in reworked and child["state"] != "SUCCEEDED"]
+        incomplete = self.service.graph.incomplete_work(descendants)
         unsuccessful = [child_results[child["id"]] for child in descendants
                         if child["state"] != "SUCCEEDED"]
         incomplete_artifacts = {item["id"] for child in unsuccessful for item in child.get("artifacts", [])}
@@ -926,7 +942,7 @@ class LeaderRuntime:
             "observation_refs": tuple(ref for ref in result.observation_refs if ref not in incomplete_observations),
             "effect_refs": tuple(ref for ref in result.effect_refs if ref not in incomplete_effects),
         })
-        if not incomplete:
+        if not incomplete or result.status != "completed":
             return result
         if claim.get("takeover"):
             root_id, run_id = claim["target_root_task_id"], claim["run_id"]
@@ -942,9 +958,12 @@ class LeaderRuntime:
         labels = {"FAILED": "失败", "PARTIAL": "仅部分完成", "BLOCKED": "受阻",
                   "CANCELLED": "已取消", "EXPIRED": "已过期"}
         gaps = "、".join(f"{count} 项{labels[state]}" for state, count in states.items() if count)
+        limitations = [item for child in incomplete
+                       for item in child_results[child["id"]].get("limitations", [])]
+        summary = f"任务未能确认完成：{gaps or '子任务尚未成功'}；尚无可核验的接管或返工结果。"
         return result.model_copy(update={
-            "status": "blocked",
-            "summary": f"任务未能确认完成：{gaps or '子任务尚未成功'}；尚无可核验的接管或返工结果。",
+            "status": "blocked", "summary": self._scheduled_summary(summary, descendants, child_results),
+            "limitations": tuple(dict.fromkeys((*result.limitations, *limitations))),
         })
 
     async def express_scheduled_blocked(self, run_id):
@@ -1472,13 +1491,17 @@ class LeaderRuntime:
                 event = InboundEvent.model_validate_json(claim["event_json"])
                 if claim.get("target_root_task_id"):
                     target = conn.execute(select(tasks).where(tasks.c.id == claim["target_root_task_id"])).mappings().one()
+                    if (json.loads(target["context_json"]).get("schedule_fire_id")
+                            and not self.service._silent_schedule(target)):
+                        return {"accepted": False, "reason": "scheduled_progress_internal"}
                     result = self.service._notification(conn, target, run_id, text, "progress",
                         payload.get("importance", "normal"), notice_id)
                 else:
                     deliveries = self.core.outbox.enqueue_text(conn, target=event.conversation, text=text,
                         origin_kind="chat", origin_id="progress:" + notice_id + ":turn:" + claim["session_id"] + ":" + claim["source_ids"][0],
                         reply_context=event.reply_context, requester=event.principal, ttl_seconds=300,
-                        anchor_message_id=event.platform_message_id, purpose="progress")
+                        anchor_message_id=event.platform_message_id, purpose="progress",
+                        allow_proactive=payload.get("importance") == "important")
                     result = {"accepted": bool(deliveries), "notification_id": notice_id}
                 remaining = None
                 if event.reply_context:

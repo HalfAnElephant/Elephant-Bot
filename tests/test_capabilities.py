@@ -186,7 +186,7 @@ async def test_cli_literal_stdin_and_bounded_output(context, tmp_path):
     result = await cli({"argv": ["issue", "create", "--body-file", "-"], "stdin": literal}, context)
     assert result["stdout"] == literal
     assert not (tmp_path / "nope").exists()
-    result = await cli({"argv": [], "stdin": "a" * 2000}, context)
+    result = await cli({"argv": ["--version"], "stdin": "a" * 2000}, context)
     assert len(result["stdout"]) == 1000 and result["truncated"]
 
 
@@ -518,7 +518,7 @@ async def test_cancelled_cli_waits_for_parent_and_kills_descendants(context, tmp
         + 'sys.stdout.write("x"*300000);sys.stdout.flush();' + ('sys.exit(0)' if leader_exits else 'time.sleep(60)') + '\n')
     executable.chmod(0o700)
     if adapter == "gh":
-        task = asyncio.create_task(GitHubCLI(str(executable))({"argv": ["fixture"]}, context))
+        task = asyncio.create_task(GitHubCLI(str(executable))({"argv": ["--version"]}, context))
     else:
         task = asyncio.create_task(GitService(lambda ctx: {}, executable=str(executable))._run(["fixture"], tmp_path, context))
     try:

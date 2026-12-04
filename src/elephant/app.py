@@ -5,10 +5,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
 
+from elephant.adapters.github.adapter import GitHubAdapter
+from elephant.adapters.github.inbound import accept_comment
 from elephant.adapters.qq_official.adapter import OfficialAdapter
 from elephant.adapters.qq_official.interaction_delivery import handle_callback, handle_verified_interaction
 from elephant.adapters.qq_official.interactions import InteractionStore
@@ -34,7 +36,7 @@ from elephant.storage.schema import conversations, inbox, outbox
 
 
 def create_app(settings, *, clock=None, run_background=True, official_client=None, model_client=None,
-               harnesses=None, default_harness="pi", execution=None):
+               harnesses=None, default_harness="pi", execution=None, github_client=None):
     configure_logging()
     config_store = ConfigurationStore(settings)
     settings = config_store.read()
@@ -46,6 +48,9 @@ def create_app(settings, *, clock=None, run_background=True, official_client=Non
         cfg.instance_id: OfficialAdapter(cfg, settings.deployment_id, incoming, clock, official_client)
         for cfg in settings.adapters if cfg.enabled
     }
+    if settings.github.enabled:
+        adapters[settings.github.instance_id] = GitHubAdapter(
+            settings.github, settings.deployment_id, clock, client=github_client)
     core = Core(settings, db, clock, adapters, model_client, harnesses=harnesses,
                 default_harness=default_harness, execution=execution)
     core.config_store = config_store
@@ -168,7 +173,8 @@ def create_app(settings, *, clock=None, run_background=True, official_client=Non
         adapter.interaction_handler = interaction
 
     for adapter in adapters.values():
-        attach_interactions(adapter)
+        if isinstance(adapter, OfficialAdapter):
+            attach_interactions(adapter)
     activation_lock = asyncio.Lock()
 
     async def activate_official(candidate, cfg):
@@ -297,10 +303,34 @@ def create_app(settings, *, clock=None, run_background=True, official_client=Non
         for row in rows:
             ref = refs[row["id"]]
             name = "群聊" if ref.surface == "group" else "私聊"
+            if ref.surface == "github_issue":
+                name = "GitHub 讨论"
             result.append({**row, "policy": core.policy_view(row["id"]), "display_name": name,
                            "remote_id": ref.remote_conversation_id,
                            "display_label": f"{name}（{ref.remote_conversation_id}）"})
         return result
+
+    @app.post("/webhooks/github")
+    async def github_webhook(request: Request):
+        config = core.settings.github
+        if not config.enabled:
+            raise HTTPException(404)
+        body = bytearray()
+        async for chunk in request.stream():
+            body.extend(chunk)
+            if len(body) > 2 * 1024 * 1024:
+                raise HTTPException(413)
+        try:
+            result = accept_comment(config, settings.deployment_id, incoming, clock, bytes(body), request.headers)
+            if "event_id" not in result:
+                return Response(status_code=204)
+            return JSONResponse(result, status_code=202 if result["accepted"] else 200)
+        except SQLAlchemyError:
+            raise HTTPException(503, "GitHub inbox temporarily unavailable") from None
+        except PermissionError:
+            raise HTTPException(401, "invalid GitHub webhook signature") from None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            raise HTTPException(400, "invalid GitHub webhook payload") from None
 
     @app.post("/webhooks/qq/{instance_id}")
     async def official(request: Request, instance_id: str):

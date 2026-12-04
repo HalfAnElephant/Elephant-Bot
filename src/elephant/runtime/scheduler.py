@@ -22,7 +22,7 @@ from elephant.jobs.worker import Spool, Worker, configured_github
 from elephant.pi_installation import runtime_pi_path
 from elephant.providers import ModelCapacity
 from elephant.storage.agent_schema import dialogues, focus
-from elephant.storage.task_schema import runs
+from elephant.storage.task_schema import runs, tasks
 
 logger = logging.getLogger(__name__)
 
@@ -235,7 +235,17 @@ class Scheduler:
         self.args = SimpleNamespace(pi=runtime_pi_path(self.settings.orchestration.pi_executable),
             workspace=str(data / "pi"), archive=str(data / "artifacts"), spool=str(data / "spool"),
             worker_id="daemon", github_host=self.settings.orchestration.github_host,
-            gh="gh", github_token_env="ELEPHANT_GITHUB_TOKEN", workspace_binding=[])
+            gh="gh", github_token_env="ELEPHANT_GITHUB_TOKEN", workspace_binding=[],
+            github_config=lambda: core.settings.github)
+
+        def github_claim(context):
+            with core.db.engine.connect() as conn:
+                event = conn.scalar(select(tasks.c.event_json).where(tasks.c.id == context.task_id))
+            if event is None:
+                raise PermissionError("external waiter source task is unavailable")
+            return {"event_json": event}
+
+        self.args.github_claim = github_claim
 
         async def media_headers(claim, attachment):
             from elephant.adapters.qq_official.media_download import inbound_media_headers

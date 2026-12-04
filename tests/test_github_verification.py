@@ -379,3 +379,84 @@ async def test_unclassified_effect_is_rejected_before_credentials(context):
         await cli({"argv": ["api", "graphql", "--input", "-"],
                    "stdin": '{"query":"mutation { createIssue { id } }"}'}, context)
     assert not credentials
+
+
+@pytest.mark.parametrize("argv", [["auth", "token"], ["auth", "login"], ["extension", "exec", "anything"]])
+async def test_credential_management_is_not_a_model_capability(context, argv):
+    credentials = []
+    cli = GitHubCLI("unreachable", credentials=lambda c: credentials.append(c) or {})
+    with pytest.raises(ValueError, match="cannot be resolved"):
+        await cli({"argv": argv}, context)
+    assert not credentials
+
+
+@pytest.mark.parametrize("event", [None, "PENDING", "APPROVE"])
+def test_review_rest_writes_require_exact_submitted_review_endpoint(context, event):
+    payload = json.dumps({"event": event})
+    for endpoint in ("pulls/7/reviews/12", "pulls/7/reviews/12/events", "pulls/7/reviews"):
+        action = classify(["api", "repos/a/b/" + endpoint, "--input", "-"], context, payload)
+        assert (action.effect == "write") == (event == "APPROVE" and endpoint == "pulls/7/reviews")
+
+
+async def test_inline_review_requires_readback_of_every_comment(context):
+    sha = "a" * 40
+    inline = {"path": "src/a.py", "line": 7, "side": "RIGHT", "body": "Fix this branch"}
+    review = {"id": 42, "user": {"login": "actor"}, "state": "CHANGES_REQUESTED",
+              "body": "One bug", "commit_id": sha, "submitted_at": stamp()}
+    submitted = False
+    observed_inline = {**inline, "pull_request_review_id": 42, "commit_id": sha, "user": {"login": "actor"}}
+
+    async def cli(arguments, _context):
+        endpoint = arguments["argv"][1]
+        if endpoint == "user":
+            return result({"login": "actor"})
+        if "/reviews/42/comments" in endpoint:
+            return paginated([[observed_inline]])
+        if "/reviews?" in endpoint:
+            assert "--paginate" in arguments["argv"]
+            return paginated([[], [review]] if submitted else [[]])
+        return result({"head": {"sha": sha}})
+
+    arguments = {"argv": ["api", "repos/a/b/pulls/7/reviews", "--input", "-"],
+                 "stdin": json.dumps({"event": "REQUEST_CHANGES", "body": "One bug", "commit_id": sha, "comments": [inline]})}
+    action = classify(arguments["argv"], context, arguments["stdin"])
+    verifier = GitHubVerifier(cli)
+    arguments["_preconditions"] = await verifier.prepare(context, action, arguments)
+    submitted = True
+    checked = await verifier(context, action, arguments, {"exit_code": 0})
+    assert checked[0] == "VERIFIED" and checked[1]["inline_comments"] == [observed_inline]
+    observed_inline["line"] = 8
+    assert await verifier(context, action, arguments, {"exit_code": 0}) is None
+    arguments["stdin"] = arguments["stdin"].replace(sha, "b" * 40)
+    with pytest.raises(ValueError, match="head changed"):
+        await verifier.prepare(context, action, arguments)
+
+
+@pytest.mark.parametrize("command,action", [("没问题的话就批准吧", "approve"), ("请正式要求修改", "request_changes")])
+def test_natural_language_webhook_verdict_is_bound_to_origin_pr(command, action):
+    from elephant.capabilities.github import authorize_webhook_review
+    from elephant.domain import stable_id
+
+    event = {"conversation": {"surface": "github_issue", "remote_conversation_id": "123#7",
+                              "deployment_id": "test", "adapter_instance_id": "github"},
+             "principal": {"identity_namespace": "github.com"}, "platform_message_id": "456",
+             "event_type": "message.created", "event_id": stable_id("github-issue-comment", "test", "github", "123", "456"),
+             "reply_context": {"permalink": "https://github.com/Owner/Repo/pull/7#issuecomment-456"},
+             "segments": [{"type": "text", "text": command + "\n\nReview please"}]}
+    resources = ("repo:github.com/owner/repo", "pr:github.com/owner/repo#7")
+    name = "github.pr.review." + action
+    authorize_webhook_review(event, name, resources)
+    with pytest.raises(PermissionError, match="originating PR"):
+        authorize_webhook_review(event, name, (resources[0], "pr:github.com/owner/repo#8"))
+    event["event_id"] = "scheduled-copy"
+    authorize_webhook_review(event, name, resources)
+
+
+@pytest.mark.parametrize("options", [
+    ["--method", "POST", "--method", "POST"],
+    ["--field", "event=APPROVE"],
+])
+def test_review_rest_rejects_compound_payload_sources(context, options):
+    action = classify(["api", "repos/a/b/pulls/7/reviews", "--input", "-", *options],
+                      context, '{"event":"APPROVE"}')
+    assert action.effect == "unknown"

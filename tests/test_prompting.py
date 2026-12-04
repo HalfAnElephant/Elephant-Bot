@@ -51,3 +51,36 @@ def test_internal_roles_preserve_execution_contract(role):
 def test_unknown_prompt_role_is_rejected():
     with pytest.raises(ValueError, match="unsupported"):
         assemble_prompt("unknown")
+
+
+@pytest.mark.parametrize(("source", "role", "purpose", "expected"), [
+    ("github", "leader", "user", True), ("github", "worker", "work", True),
+    ("github", "leader", "finalize", True), ("github", "leader", "compaction", False),
+    ("github", "skill_review", "work", False), ("scheduled-copy", "worker", "work", False),
+    ("qq", "leader", "user", False),
+])
+def test_github_skills_follow_webhook_origin(tmp_path, source, role, purpose, expected):
+    import json
+
+    from elephant.domain import stable_id
+
+    surface = "group" if source == "qq" else "github_issue"
+    comment_id = "123"
+    event_id = stable_id("github-issue-comment", "test", "github", "42", comment_id)
+    event = {"event_id": event_id if source != "scheduled-copy" else "scheduled",
+             "platform_message_id": comment_id, "event_type": "message.created",
+             "principal": {"identity_namespace": "github.com"},
+             "conversation": {"surface": surface, "deployment_id": "test", "adapter_instance_id": "github",
+                              "remote_conversation_id": "42#1"}}
+    gateway = RunGateway(tmp_path, "offline", "", "https://model.invalid", call=AsyncMock())
+    claim = {"task_id": "task", "run_id": "run", "fencing_token": 1, "role": role, "purpose": purpose,
+             "goal": "review a PR", "context": {}, "permission_snapshot": {"principal": {}}}
+    try:
+        gateway.bind({**claim, "event_json": json.dumps(event)})
+        for skill in ("pr-review", "create-issue"):
+            assert (f"name: {skill}" in gateway.system_prompt) == expected
+        gateway.revoke()
+        gateway.bind(claim)
+        assert "name: pr-review" not in gateway.system_prompt
+    finally:
+        gateway.revoke()

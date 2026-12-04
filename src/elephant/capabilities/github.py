@@ -1,5 +1,6 @@
 """Thin argv-only GitHub CLI adapter with conservative effect classification."""
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -300,8 +301,12 @@ def classify(argv, context, stdin=""):
                 return Action("github.unclassified", resources, "unknown")
         if "reviews" in suffix and effect == "write":
             body = api_payload(argv, stdin) or {}
-            operation = "review." + {"APPROVE": "approve", "REQUEST_CHANGES": "request_changes",
-                                      "COMMENT": "comment"}.get(body.get("event"), "create")
+            verdict = {"APPROVE": "approve", "REQUEST_CHANGES": "request_changes", "COMMENT": "comment"}.get(body.get("event"))
+            if (not re.fullmatch(r"pulls/\d+/reviews", "/".join(suffix)) or method != "POST" or not verdict
+                    or len(flag_values(argv, "--method")) > 1 or urlsplit(endpoint).query
+                    or (flag_values(argv, "--input") and fields)):
+                return Action("github.unclassified", resources, "unknown")
+            operation = "review." + verdict
         if kind == "api":
             return Action("github.api.read", resources if match else (f"github:{host}",)) if effect == "read" else Action("github.unclassified", resources, "unknown")
         return Action(f"github.{kind}.{operation}", resources, effect)
@@ -323,6 +328,20 @@ def classify(argv, context, stdin=""):
                    "delete", "enable", "disable", "dispatch", "run", "checkout", "clone", "download"}:
         return Action(f"github.{family}.{command}", resources, "write")
     return Action("github.unclassified", resources, "unknown")
+
+
+def authorize_webhook_review(event, action, resources):
+    """A webhook comment may choose a verdict only for its own PR."""
+    from elephant.adapters.github.inbound import is_comment_event
+
+    if action not in {"github.pr.review.approve", "github.pr.review.request_changes"} or not is_comment_event(event):
+        return
+    permalink = (event.get("reply_context") or {}).get("permalink") or ""
+    target = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/pull/(\d+)#issuecomment-\d+", permalink)
+    expected = ({f"repo:github.com/{target[1].lower()}",
+                 f"pr:github.com/{target[1].lower()}#{target[2]}"} if target else set())
+    if not expected or set(resources) != expected:
+        raise PermissionError("GitHub webhook verdict is restricted to the originating PR")
 
 
 class GitHubCLI:
@@ -364,10 +383,9 @@ class GitHubCLI:
             argv = ["api", f"repos/{repository}/pulls/{number}/reviews", "--method", "POST", "--input", "-"]
             stdin = json.dumps({"event": event, "body": body, "commit_id": reviewed}, ensure_ascii=False)
         checked = normalize_argv(argv)
-        if argv and argv[0] in {"api", "pr", "issue", "run", "workflow", "repo", "release", "project"}:
-            action = classify(argv, context, stdin)
-            if action.effect == "unknown":
-                raise ValueError("GitHub command target or effect cannot be resolved safely")
+        action = classify(argv, context, stdin)
+        if action.effect == "unknown":
+            raise ValueError("GitHub command target or effect cannot be resolved safely")
         for value in flag_values(checked, "--input", "--body-file", "--template-file"):
             if value != "-":
                 raise ValueError("file input must use literal stdin or stdin_ref")
@@ -384,6 +402,8 @@ class GitHubCLI:
         if context.repository:
             environment["GH_REPO"] = context.repository
         credentials = self.credentials(context)
+        if inspect.isawaitable(credentials):
+            credentials = await credentials
         if set(credentials) - {"GH_TOKEN", "GH_ENTERPRISE_TOKEN"}:
             raise ValueError("credential provider returned unsupported environment fields")
         environment.update(credentials)

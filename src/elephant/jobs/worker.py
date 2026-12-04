@@ -597,13 +597,46 @@ class Worker:
                 await asyncio.gather(heartbeat, return_exceptions=True)
 
 
-def configured_github(args):
+def configured_github(args, claim=None):
     from elephant.capabilities.github import GitHubCLI
     host = getattr(args, "github_host", "github.com")
     executable = getattr(args, "gh", "gh")
+    verified_bot = None
     def credentials(context):
         if context.host != host:
             raise PermissionError("credential host differs from requested host")
+        source = claim() if callable(claim) else claim
+        if source is None and getattr(args, "github_claim", None):
+            source = args.github_claim(context)
+        event = json.loads(source["event_json"]) if source and source.get("event_json") else {}
+        if event.get("conversation", {}).get("surface") == "github_issue":
+            config = getattr(args, "github_config", None)
+            config = config() if callable(config) else config
+            if config is None or config.host != host:
+                raise PermissionError("GitHub-origin run has no dedicated bot configuration")
+            from elephant.domain import InboundEvent
+            if not config.admits(InboundEvent.model_validate_json(source["event_json"])):
+                raise PermissionError("GitHub-origin run is no longer authorized")
+            token = credential_env(config.token_env)
+            if not token:
+                raise PermissionError("dedicated GitHub bot credential is unavailable")
+            async def bot_credentials():
+                nonlocal verified_bot
+                identity = (token, config.bot_id.casefold())
+                if identity != verified_bot:
+                    try:
+                        async with httpx.AsyncClient(timeout=5, follow_redirects=False) as client:
+                            response = await client.get("https://api.github.com/user", headers={
+                                "Authorization": "Bearer " + token, "Accept": "application/vnd.github+json"})
+                        response.raise_for_status()
+                        user = response.json()
+                    except (httpx.HTTPError, ValueError) as exc:
+                        raise PermissionError("dedicated GitHub bot identity is unavailable") from exc
+                    if not isinstance(user, dict) or str(user.get("login", "")).casefold() != config.bot_id.casefold():
+                        raise PermissionError("dedicated GitHub bot identity mismatch")
+                    verified_bot = identity
+                return {"GH_TOKEN": token}
+            return bot_credentials()
         # Ignore gh's environment overrides so the local login really takes precedence.
         environment = {key: value for key, value in os.environ.items() if key not in {
             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN", "GH_DEBUG"}}
@@ -632,7 +665,7 @@ class GeneralRun(PiHarness):
         self.prepare_workspace(workspace)
         self.archive = Path(args.archive)
         self.server = self.server_task = self.listener = None
-        github = configured_github(args)
+        github = configured_github(args, claim=lambda: self.claim)
         gateway = RunGateway(workspace, args.model, credential_env(getattr(args, "model_key_env", "ELEPHANT_RUNNER_OPENAI_KEY"), ""),
             args.model_endpoint, call=self.gateway_call, upload=self.gateway_upload, capacity=capacity, github=github,
             github_host=getattr(args, "github_host", "github.com"),

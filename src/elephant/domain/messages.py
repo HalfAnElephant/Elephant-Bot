@@ -17,6 +17,7 @@ class Surface(StrEnum):
     PRIVATE = "private"
     GROUP = "group"
     GUILD_CHANNEL = "guild_channel"
+    GITHUB_ISSUE = "github_issue"
     GUILD_PRIVATE = "guild_private"
 
 
@@ -113,6 +114,8 @@ Segment = Annotated[
 
 class ReplyContext(DTO):
     platform_message_id: str
+    permalink: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    quote_text: str | None = Field(default=None, exclude_if=lambda value: value is None)
     source: Literal["message", "interaction"] = "message"
     expires_at: datetime | None = None
     event_id: str | None = None
